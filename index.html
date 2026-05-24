@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lucky Scoop</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 min-h-screen">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useRef, useEffect, useCallback } = React;
+
+    // ── Tier & product config ──────────────────────────────────────────────
+
+    const TIERS = [
+      { id: 'common',    name: 'Common',     weight: 60, emoji: '⚪' },
+      { id: 'uncommon',  name: 'Uncommon',   weight: 25, emoji: '🟢' },
+      { id: 'rare',      name: 'Rare',       weight: 13, emoji: '🟣' },
+      { id: 'ultraRare', name: 'Ultra Rare', weight: 2,  emoji: '🌟' },
+    ];
+
+    const PRODUCTS = [
+      { id: 'small', name: 'Small Scoop', itemCount: 15,  price: 5,  emoji: '🥄', desc: 'Perfect starter scoop' },
+      { id: 'mega',  name: 'Mega Scoop',  itemCount: 40,  price: 12, emoji: '🍨', desc: 'Our most popular size' },
+      { id: 'ultra', name: 'Ultra Scoop', itemCount: 100, price: 25, emoji: '🏆', desc: 'Maximum chaos, maximum rewards' },
+    ];
+
+    // ── RNG ────────────────────────────────────────────────────────────────
+
+    function pickWeightedTier() {
+      const total = TIERS.reduce((s, t) => s + t.weight, 0);
+      let r = Math.random() * total;
+      for (const tier of TIERS) { r -= tier.weight; if (r <= 0) return tier; }
+      return TIERS[TIERS.length - 1];
+    }
+    function generateScoop(itemCount) { return Array.from({ length: itemCount }, pickWeightedTier); }
+    function summarizeScoop(items) {
+      const s = {}; for (const t of TIERS) s[t.id] = 0;
+      for (const item of items) s[item.id]++;
+      return s;
+    }
+    function runDistributionTest(trials, itemCount) {
+      const totals = {}; for (const t of TIERS) totals[t.id] = 0;
+      for (let i = 0; i < trials; i++) for (const item of generateScoop(itemCount)) totals[item.id]++;
+      const grand = trials * itemCount, obs = {};
+      for (const t of TIERS) obs[t.id] = ((totals[t.id] / grand) * 100).toFixed(2);
+      return obs;
+    }
+
+    // ── Canvas constants ───────────────────────────────────────────────────
+
+    const CW = 500, CH = 370;
+    const BCX = 250, BCY = 225, BR = 135;
+    const GRAVITY = 0.32, DAMPING = 0.983, RESTITUTION = 0.22;
+    const TIER_COLORS = {
+      common: '#9ca3af', uncommon: '#22c55e', rare: '#a855f7', ultraRare: '#facc15',
+    };
+    const SCOOP_R = 55;
+    const SCOOP_START = { x: 490, y: 45 };
+    const SCOOP_DIP   = { x: BCX + 25, y: BCY - 15 };
+
+    const PHASE = { SETTLING: 0, READY: 1, SCOOPING: 2, CAPTURING: 3, LIFTING: 4, DONE: 5 };
+
+    function beadRadius(n) { return n <= 20 ? 11 : n <= 55 ? 8 : 5; }
+
+    function createBeads(scoopItems) {
+      const r = beadRadius(scoopItems.length);
+      return scoopItems.map((tier) => {
+        const a = Math.random() * Math.PI * 2;
+        const d = Math.random() * (BR - r) * 0.38;
+        return {
+          x: BCX + Math.cos(a) * d,
+          y: BCY - BR * 0.52 + Math.random() * BR * 0.18,
+          vx: (Math.random() - 0.5) * 5,
+          vy: (Math.random() - 0.5) * 2,
+          r, tier, captured: false,
+        };
+      });
+    }
+
+    function easeInOut(t) { t = Math.max(0, Math.min(1, t)); return t < 0.5 ? 2*t*t : -1+(4-2*t)*t; }
+    function lerpPt(a, b, t) { const e = easeInOut(t); return { x: a.x+(b.x-a.x)*e, y: a.y+(b.y-a.y)*e }; }
+
+    // ── Canvas drawing ─────────────────────────────────────────────────────
+
+    function drawBackground(ctx) {
+      const grad = ctx.createLinearGradient(0, 0, 0, CH);
+      grad.addColorStop(0, '#0f172a');
+      grad.addColorStop(1, '#1e1b4b');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, CW, CH);
+    }
+
+    function drawBowl(ctx) {
+      // Shadow
+      ctx.save();
+      ctx.shadowColor = '#4f46e5';
+      ctx.shadowBlur = 28;
+      ctx.beginPath();
+      ctx.arc(BCX, BCY, BR, 0, Math.PI * 2);
+      ctx.strokeStyle = '#4338ca';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+
+      // Body fill
+      const grad = ctx.createRadialGradient(BCX - 45, BCY - 35, 18, BCX, BCY, BR);
+      grad.addColorStop(0, 'rgba(55,65,95,0.97)');
+      grad.addColorStop(1, 'rgba(12,18,40,0.99)');
+      ctx.beginPath();
+      ctx.arc(BCX, BCY, BR, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Rim
+      ctx.beginPath();
+      ctx.arc(BCX, BCY, BR, 0, Math.PI * 2);
+      ctx.strokeStyle = '#4f46e5';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // Inner sheen
+      ctx.beginPath();
+      ctx.arc(BCX, BCY, BR - 3, Math.PI * 1.18, Math.PI * 1.82);
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+      ctx.lineWidth = 6;
+      ctx.stroke();
+    }
+
+    function drawBead(ctx, b) {
+      const color = TIER_COLORS[b.tier.id];
+      ctx.save();
+
+      // Glow for ultra rare
+      if (b.tier.id === 'ultraRare') {
+        ctx.shadowColor = '#facc15';
+        ctx.shadowBlur = 10;
+      }
+
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+
+      // Specular shine
+      const shine = ctx.createRadialGradient(
+        b.x - b.r * 0.3, b.y - b.r * 0.3, b.r * 0.05,
+        b.x, b.y, b.r
+      );
+      shine.addColorStop(0, 'rgba(255,255,255,0.58)');
+      shine.addColorStop(0.42, 'rgba(255,255,255,0.04)');
+      shine.addColorStop(1, 'rgba(0,0,0,0.22)');
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fillStyle = shine;
+      ctx.fill();
+
+      // Capture ring
+      if (b.captured) {
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r + 3, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    function drawScoop(ctx, sx, sy) {
+      ctx.save();
+      // Handle
+      ctx.beginPath();
+      ctx.moveTo(sx + SCOOP_R * 0.55, sy - SCOOP_R * 0.55);
+      ctx.lineTo(sx + 88, sy - 88);
+      ctx.strokeStyle = '#c4b5fd';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      // Cup shadow
+      ctx.shadowColor = '#6366f1';
+      ctx.shadowBlur = 16;
+
+      // Cup fill
+      ctx.beginPath();
+      ctx.arc(sx, sy, SCOOP_R, Math.PI * 0.25, Math.PI * 1.25);
+      ctx.fillStyle = 'rgba(79,70,229,0.28)';
+      ctx.fill();
+      ctx.strokeStyle = '#818cf8';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    // ── Simulator (M3 + M4) ────────────────────────────────────────────────
+
+    function SimulatorView({ scoopItems, scoopNumber, totalScoops, onClaim }) {
+      const canvasRef = useRef(null);
+      const gRef      = useRef(null);
+      const [phase,   setPhase]   = useState(PHASE.SETTLING);
+      const [summary, setSummary] = useState(null);
+
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        const ctx    = canvas.getContext('2d');
+
+        const g = {
+          beads:      createBeads(scoopItems),
+          phase:      PHASE.SETTLING,
+          phaseTimer: 0,
+          scoopPos:   { ...SCOOP_START },
+          rafId:      null,
+        };
+        gRef.current = g;
+
+        let last = performance.now();
+
+        function tick(now) {
+          const dt = Math.min(now - last, 50);
+          last = now;
+          g.phaseTimer += dt;
+          const tMs = g.phaseTimer;
+
+          // ── Physics ──────────────────────────────────────────────────
+          const beads = g.beads;
+          const n     = beads.length;
+          const captured = beads.filter(b => b.captured);
+
+          // Captured beads cluster around scoop
+          captured.forEach((b, ci) => {
+            const cols = Math.min(5, captured.length);
+            const tx = g.scoopPos.x + ((ci % cols) - (cols - 1) / 2) * b.r * 2.1;
+            const ty = g.scoopPos.y + 8 + Math.floor(ci / cols) * b.r * 2.1;
+            b.x += (tx - b.x) * 0.13;
+            b.y += (ty - b.y) * 0.13;
+            b.vx *= 0.6;
+            b.vy *= 0.6;
+          });
+
+          // Free beads: gravity + bowl constraint
+          for (let i = 0; i < n; i++) {
+            const b = beads[i];
+            if (b.captured) continue;
+            b.vy += GRAVITY;
+            b.vx *= DAMPING;
+            b.vy *= DAMPING;
+            b.x  += b.vx;
+            b.y  += b.vy;
+            const dx = b.x - BCX, dy = b.y - BCY;
+            const d  = Math.sqrt(dx * dx + dy * dy);
+            const maxD = BR - b.r;
+            if (d > maxD && d > 0) {
+              const nx = dx / d, ny = dy / d;
+              b.x = BCX + nx * maxD;
+              b.y = BCY + ny * maxD;
+              const dot = b.vx * nx + b.vy * ny;
+              if (dot > 0) {
+                b.vx = (b.vx - 2 * dot * nx) * RESTITUTION;
+                b.vy = (b.vy - 2 * dot * ny) * RESTITUTION;
+              }
+            }
+          }
+
+          // Bead–bead separation
+          for (let i = 0; i < n; i++) {
+            for (let j = i + 1; j < n; j++) {
+              const a = beads[i], b2 = beads[j];
+              if (a.captured && b2.captured) continue;
+              const dx = b2.x - a.x, dy = b2.y - a.y;
+              const d2 = dx * dx + dy * dy;
+              const minD = a.r + b2.r;
+              if (d2 < minD * minD && d2 > 0.001) {
+                const d   = Math.sqrt(d2);
+                const nx  = dx / d, ny = dy / d;
+                const ov  = (minD - d) * 0.46;
+                if (!a.captured)  { a.x  -= nx * ov; a.y  -= ny * ov; }
+                if (!b2.captured) { b2.x += nx * ov; b2.y += ny * ov; }
+                const dv = (b2.vx - a.vx) * nx + (b2.vy - a.vy) * ny;
+                if (dv < 0) {
+                  const imp = dv * 0.48;
+                  if (!a.captured)  { a.vx  += imp * nx; a.vy  += imp * ny; }
+                  if (!b2.captured) { b2.vx -= imp * nx; b2.vy -= imp * ny; }
+                }
+              }
+            }
+          }
+
+          // ── Phase transitions ─────────────────────────────────────────
+          if (g.phase === PHASE.SETTLING && tMs > 2100) {
+            g.phase = PHASE.READY;
+            setPhase(PHASE.READY);
+          }
+
+          if (g.phase === PHASE.SCOOPING) {
+            const p = tMs / 920;
+            g.scoopPos = lerpPt(SCOOP_START, SCOOP_DIP, p);
+            if (p >= 1) {
+              const capCount = Math.ceil(n * 0.34);
+              [...beads]
+                .sort((a, b2) =>
+                  Math.hypot(a.x - SCOOP_DIP.x, a.y - SCOOP_DIP.y) -
+                  Math.hypot(b2.x - SCOOP_DIP.x, b2.y - SCOOP_DIP.y)
+                )
+                .slice(0, capCount)
+                .forEach(b => { b.captured = true; });
+              g.phase = PHASE.CAPTURING;
+              g.phaseTimer = 0;
+            }
+          }
+
+          if (g.phase === PHASE.CAPTURING && tMs > 680) {
+            g.phase = PHASE.LIFTING;
+            g.phaseTimer = 0;
+            setPhase(PHASE.LIFTING);
+          }
+
+          if (g.phase === PHASE.LIFTING) {
+            const p = tMs / 920;
+            g.scoopPos = lerpPt(SCOOP_DIP, SCOOP_START, p);
+            if (p >= 1) {
+              g.phase = PHASE.DONE;
+              setSummary(summarizeScoop(scoopItems));
+              setPhase(PHASE.DONE);
+              return; // stop RAF
+            }
+          }
+
+          // ── Draw ─────────────────────────────────────────────────────
+          drawBackground(ctx);
+          drawBowl(ctx);
+          for (const b of beads) if (!b.captured) drawBead(ctx, b);
+          if (g.phase !== PHASE.SETTLING && g.phase !== PHASE.READY) {
+            drawScoop(ctx, g.scoopPos.x, g.scoopPos.y);
+          }
+          for (const b of beads) if (b.captured) drawBead(ctx, b);
+
+          g.rafId = requestAnimationFrame(tick);
+        }
+
+        g.rafId = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(g.rafId);
+      }, []); // eslint-disable-line — intentionally runs once per mount
+
+      const triggerScoop = () => {
+        const g = gRef.current;
+        if (!g || g.phase !== PHASE.READY) return;
+        g.phase = PHASE.SCOOPING;
+        g.phaseTimer = 0;
+        setPhase(PHASE.SCOOPING);
+      };
+
+      const statusLabel = {
+        [PHASE.SETTLING]:  'Beads settling…',
+        [PHASE.READY]:     'Ready — trigger your scoop!',
+        [PHASE.SCOOPING]:  'Scooping…',
+        [PHASE.CAPTURING]: 'Capturing…',
+        [PHASE.LIFTING]:   'Lifting…',
+        [PHASE.DONE]:      '🎉 Scoop complete!',
+      }[phase];
+
+      return (
+        <main className="max-w-xl mx-auto px-4 py-8 flex flex-col items-center gap-5">
+          {totalScoops > 1 && (
+            <div className="text-sm text-gray-400 font-mono">
+              Scoop {scoopNumber} of {totalScoops}
+            </div>
+          )}
+
+          <h2 className="text-2xl font-bold text-white">{statusLabel}</h2>
+
+          <div className="relative w-full" style={{ maxWidth: 500 }}>
+            <canvas
+              ref={canvasRef}
+              width={CW}
+              height={CH}
+              style={{ width: '100%', height: 'auto', borderRadius: 16, display: 'block' }}
+            />
+
+            {phase === PHASE.DONE && summary && (
+              <div className="absolute inset-0 flex items-center justify-center rounded-2xl"
+                   style={{ background: 'rgba(0,0,0,0.72)', backdropFilter: 'blur(4px)' }}>
+                <div className="bg-gray-900 border border-purple-500 rounded-2xl p-6 mx-4 w-full max-w-xs text-center shadow-2xl shadow-purple-900/40">
+                  <div className="text-4xl mb-1">🎊</div>
+                  <h3 className="text-xl font-bold text-white mb-4">Your Scoop</h3>
+                  <div className="flex flex-col gap-2 mb-6">
+                    {TIERS.filter(t => summary[t.id] > 0).map(t => (
+                      <div key={t.id} className="flex items-center justify-between bg-gray-800 rounded-xl px-4 py-2.5">
+                        <span className="flex items-center gap-2 text-white text-sm">
+                          <span>{t.emoji}</span>{t.name}
+                        </span>
+                        <span className="font-bold text-purple-300">×{summary[t.id]}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    onClick={() => onClaim(scoopItems)}
+                    className="w-full bg-purple-600 hover:bg-purple-500 text-white font-bold py-3 rounded-xl transition-colors"
+                  >
+                    Add to Vault →
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {phase === PHASE.READY && (
+            <button
+              onClick={triggerScoop}
+              className="animate-pulse bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white font-bold text-lg px-10 py-4 rounded-2xl transition-all hover:scale-105 shadow-lg shadow-purple-900/50"
+            >
+              🥄 Trigger Scoop!
+            </button>
+          )}
+        </main>
+      );
+    }
+
+    // ── Header ─────────────────────────────────────────────────────────────
+
+    function Header({ view, setView, cartCount, onCartClick }) {
+      return (
+        <header className="bg-gray-900 border-b border-gray-800 sticky top-0 z-40">
+          <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
+            <button onClick={() => setView('shop')} className="flex items-center gap-2 group">
+              <span className="text-2xl">🥄</span>
+              <span className="text-xl font-bold text-white group-hover:text-purple-400 transition-colors">Lucky Scoop</span>
+            </button>
+            <nav className="flex items-center gap-2">
+              {['shop', 'vault'].map(v => (
+                <button key={v} onClick={() => setView(v)}
+                  className={`px-4 py-2 rounded-lg text-sm font-medium capitalize transition-colors ${
+                    view === v ? 'bg-purple-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                  }`}
+                >{v === 'vault' ? 'My Vault' : 'Shop'}</button>
+              ))}
+              <button onClick={onCartClick}
+                className="relative ml-2 p-2 rounded-lg bg-gray-800 hover:bg-gray-700 transition-colors text-white"
+              >
+                🛒
+                {cartCount > 0 && (
+                  <span className="absolute -top-1 -right-1 bg-purple-600 text-white text-xs font-bold rounded-full w-5 h-5 flex items-center justify-center">
+                    {cartCount}
+                  </span>
+                )}
+              </button>
+            </nav>
+          </div>
+        </header>
+      );
+    }
+
+    // ── Product Card ───────────────────────────────────────────────────────
+
+    function ProductCard({ product, onAdd }) {
+      return (
+        <div className="bg-gray-900 border border-gray-800 rounded-2xl p-6 flex flex-col gap-4 hover:border-purple-500 transition-all hover:-translate-y-1 hover:shadow-lg hover:shadow-purple-900/20">
+          <div className="text-center">
+            <div className="text-5xl mb-3">{product.emoji}</div>
+            <h3 className="text-xl font-bold text-white">{product.name}</h3>
+            <p className="text-gray-400 text-sm mt-1">{product.desc}</p>
+          </div>
+          <div className="bg-gray-800/50 rounded-xl p-3 flex flex-col gap-1">
+            <div className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-1">Drop Rates</div>
+            {TIERS.map(t => (
+              <div key={t.id} className="flex justify-between text-xs text-gray-400">
+                <span className="flex items-center gap-1"><span>{t.emoji}</span>{t.name}</span>
+                <span>{t.weight}%</span>
+              </div>
+            ))}
+          </div>
+          <div className="flex items-center justify-between mt-auto">
+            <div>
+              <div className="text-2xl font-bold text-white">${product.price}</div>
+              <div className="text-xs text-gray-500">{product.itemCount} items per scoop</div>
+            </div>
+            <button onClick={() => onAdd(product)}
+              className="bg-purple-600 hover:bg-purple-500 text-white font-semibold px-5 py-2.5 rounded-xl transition-colors">
+              Add to Cart
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // ── Cart Drawer ────────────────────────────────────────────────────────
+
+    function CartPanel({ cart, onClose, onCheckout, onUpdate }) {
+      const getProduct = id => PRODUCTS.find(p => p.id === id);
+      const total      = cart.reduce((s, i) => s + getProduct(i.productId).price * i.qty, 0);
+      const count      = cart.reduce((s, i) => s + i.qty, 0);
+      return (
+        <div className="fixed inset-0 z-50 flex" onClick={onClose}>
+          <div className="flex-1 bg-black/60" />
+          <div className="w-full max-w-sm bg-gray-900 border-l border-gray-800 flex flex-col h-full" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-5 border-b border-gray-800">
+              <h2 className="text-lg font-bold text-white">Cart ({count})</h2>
+              <button onClick={onClose} className="text-gray-400 hover:text-white text-xl">✕</button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-3">
+              {cart.length === 0
+                ? <p className="text-gray-500 text-center mt-10">Your cart is empty</p>
+                : cart.map(item => {
+                    const p = getProduct(item.productId);
+                    return (
+                      <div key={item.productId} className="bg-gray-800 rounded-xl p-4 flex items-center gap-3">
+                        <span className="text-2xl">{p.emoji}</span>
+                        <div className="flex-1">
+                          <div className="text-white font-medium">{p.name}</div>
+                          <div className="text-gray-400 text-sm">${p.price} each</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => onUpdate(item.productId, item.qty - 1)} className="w-6 h-6 rounded-full bg-gray-700 hover:bg-gray-600 text-white flex items-center justify-center text-sm">−</button>
+                          <span className="text-white font-medium w-4 text-center">{item.qty}</span>
+                          <button onClick={() => onUpdate(item.productId, item.qty + 1)} className="w-6 h-6 rounded-full bg-gray-700 hover:bg-gray-600 text-white flex items-center justify-center text-sm">+</button>
+                        </div>
+                      </div>
+                    );
+                  })
+              }
+            </div>
+            {cart.length > 0 && (
+              <div className="p-5 border-t border-gray-800">
+                <div className="flex justify-between text-white font-semibold mb-4">
+                  <span>Total</span><span>${total}</span>
+                </div>
+                <button onClick={onCheckout} className="w-full bg-purple-600 hover:bg-purple-500 text-white font-bold py-3 rounded-xl transition-colors">
+                  Checkout →
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // ── RNG Dev Panel (M2) ─────────────────────────────────────────────────
+
+    function RngTestPanel() {
+      const [lastScoop, setLastScoop] = useState(null);
+      const [simResult, setSimResult] = useState(null);
+      const [running,   setRunning]   = useState(false);
+
+      const roll = (n) => { setLastScoop({ n, summary: summarizeScoop(generateScoop(n)) }); setSimResult(null); };
+      const runSim = () => {
+        setRunning(true);
+        setTimeout(() => { setSimResult(runDistributionTest(1000, 40)); setRunning(false); }, 20);
+      };
+
+      return (
+        <div className="border border-dashed border-gray-700 rounded-2xl p-6 mt-14">
+          <div className="flex items-center gap-2 mb-4">
+            <span className="text-xs font-mono bg-yellow-900/50 text-yellow-400 border border-yellow-700 px-2 py-0.5 rounded">DEV — M2</span>
+            <h2 className="text-white font-semibold">RNG Verification</h2>
+          </div>
+          <div className="flex flex-wrap gap-2 mb-4">
+            {PRODUCTS.map(p => (
+              <button key={p.id} onClick={() => roll(p.itemCount)} className="bg-gray-800 hover:bg-gray-700 text-white text-sm px-4 py-2 rounded-lg transition-colors">
+                Roll {p.name} ({p.itemCount})
+              </button>
+            ))}
+            <button onClick={runSim} disabled={running} className="bg-yellow-600 hover:bg-yellow-500 disabled:opacity-50 text-white text-sm font-medium px-4 py-2 rounded-lg transition-colors">
+              {running ? 'Running…' : 'Run 1000× Mega'}
+            </button>
+          </div>
+          {lastScoop && (
+            <div className="bg-gray-800/50 rounded-xl p-4 mb-4 flex flex-wrap gap-4 items-center">
+              <span className="text-xs text-gray-500 font-mono">last scoop ({lastScoop.n} items)</span>
+              {TIERS.map(t => (
+                <span key={t.id} className="flex items-center gap-1.5 text-sm">
+                  <span>{t.emoji}</span>
+                  <span className="text-gray-400">{t.name}:</span>
+                  <span className="text-white font-bold">{lastScoop.summary[t.id]}</span>
+                </span>
+              ))}
+              <span className="ml-auto text-purple-400 font-bold text-sm">
+                Σ {Object.values(lastScoop.summary).reduce((a,b)=>a+b,0)}
+              </span>
+            </div>
+          )}
+          {simResult && (
+            <div className="bg-gray-800/50 rounded-xl p-4">
+              <div className="text-xs text-gray-500 font-mono mb-3">1000× — observed vs expected (pass = Δ ≤ 2%)</div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                {TIERS.map(t => {
+                  const obs = parseFloat(simResult[t.id]), diff = Math.abs(obs - t.weight).toFixed(2), ok = parseFloat(diff) <= 2;
+                  return (
+                    <div key={t.id} className={`rounded-lg p-3 border ${ok ? 'border-green-800 bg-green-900/20' : 'border-red-800 bg-red-900/20'}`}>
+                      <div className="text-xs text-gray-400 mb-1">{t.emoji} {t.name}</div>
+                      <div className="text-white font-bold text-lg">{obs}%</div>
+                      <div className="text-xs text-gray-500">expected {t.weight}%</div>
+                      <div className={`text-xs font-semibold mt-0.5 ${ok ? 'text-green-400' : 'text-red-400'}`}>{ok?'✓':'✗'} Δ {diff}%</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ── Shop View ──────────────────────────────────────────────────────────
+
+    function ShopView({ onAdd }) {
+      return (
+        <main className="max-w-6xl mx-auto px-4 py-12">
+          <div className="text-center mb-12">
+            <h1 className="text-4xl md:text-5xl font-black text-white mb-4">
+              Spin the <span className="text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-400">Lucky Scoop</span>
+            </h1>
+            <p className="text-gray-400 text-lg max-w-xl mx-auto">Pick your scoop size, trigger the simulator, and discover your mystery bundle.</p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {PRODUCTS.map(p => <ProductCard key={p.id} product={p} onAdd={onAdd} />)}
+          </div>
+          <RngTestPanel />
+        </main>
+      );
+    }
+
+    // ── Checkout View ──────────────────────────────────────────────────────
+
+    function CheckoutView({ cart, onComplete, onBack }) {
+      const [form, setForm]           = useState({ name: '', address: '' });
+      const [submitted, setSubmitted] = useState(false);
+      const getProduct = id => PRODUCTS.find(p => p.id === id);
+      const total      = cart.reduce((s, i) => s + getProduct(i.productId).price * i.qty, 0);
+      const totalItems = cart.reduce((s, i) => s + getProduct(i.productId).itemCount * i.qty, 0);
+
+      const handleSubmit = (e) => {
+        e.preventDefault();
+        if (!form.name.trim() || !form.address.trim()) return;
+        setSubmitted(true);
+        setTimeout(() => onComplete(form), 1200);
+      };
+
+      if (submitted) return (
+        <div className="max-w-md mx-auto px-4 py-24 text-center">
+          <div className="text-6xl mb-4">🎉</div>
+          <h2 className="text-2xl font-bold text-white mb-2">Order placed!</h2>
+          <p className="text-gray-400">Starting simulator…</p>
+        </div>
+      );
+
+      return (
+        <main className="max-w-lg mx-auto px-4 py-12">
+          <button onClick={onBack} className="text-gray-400 hover:text-white text-sm mb-6 flex items-center gap-1 transition-colors">← Back to shop</button>
+          <h1 className="text-2xl font-bold text-white mb-8">Checkout</h1>
+          <div className="bg-gray-900 border border-gray-800 rounded-2xl p-5 mb-6">
+            <h3 className="text-white font-semibold mb-3">Order Summary</h3>
+            {cart.map(item => {
+              const p = getProduct(item.productId);
+              return (
+                <div key={item.productId} className="flex justify-between text-sm py-2 border-b border-gray-800 last:border-0">
+                  <span className="text-gray-300">{p.emoji} {p.name} × {item.qty}</span>
+                  <span className="text-white">${p.price * item.qty}</span>
+                </div>
+              );
+            })}
+            <div className="flex justify-between font-bold text-white pt-3">
+              <span>Total ({totalItems} items)</span><span>${total}</span>
+            </div>
+          </div>
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            {[['name','Name','Your name'],['address','Shipping Address','123 Main St, City, State']].map(([field,label,ph]) => (
+              <div key={field}>
+                <label className="block text-sm text-gray-400 mb-1">{label}</label>
+                <input type="text" value={form[field]} placeholder={ph}
+                  onChange={e => setForm(f => ({ ...f, [field]: e.target.value }))}
+                  className="w-full bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:outline-none focus:border-purple-500"
+                />
+              </div>
+            ))}
+            <div className="bg-purple-950/50 border border-purple-800/50 rounded-xl p-4 text-sm text-purple-300 text-center">
+              🧪 Free test order — no real payment
+            </div>
+            <button type="submit" disabled={!form.name.trim() || !form.address.trim()}
+              className="bg-purple-600 hover:bg-purple-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold py-3.5 rounded-xl transition-colors">
+              Complete Free Test Order
+            </button>
+          </form>
+        </main>
+      );
+    }
+
+    // ── Vault View ─────────────────────────────────────────────────────────
+
+    function VaultView({ vault, onShop }) {
+      const grouped = {};
+      for (const t of TIERS) grouped[t.id] = vault.filter(v => v.tierId === t.id).length;
+      const total = vault.length;
+
+      if (total === 0) return (
+        <main className="max-w-2xl mx-auto px-4 py-24 text-center">
+          <div className="text-6xl mb-4">🏛️</div>
+          <h1 className="text-2xl font-bold text-white mb-2">My Vault</h1>
+          <p className="text-gray-500 mb-6">No items yet — buy a scoop to start your collection!</p>
+          <button onClick={onShop} className="bg-purple-600 hover:bg-purple-500 text-white font-semibold px-6 py-3 rounded-xl transition-colors">Browse Shop →</button>
+        </main>
+      );
+
+      return (
+        <main className="max-w-4xl mx-auto px-4 py-12">
+          <div className="flex items-center justify-between mb-8">
+            <h1 className="text-2xl font-bold text-white">My Vault <span className="text-gray-500 font-normal text-lg">({total} items)</span></h1>
+            <button onClick={onShop} className="bg-purple-600 hover:bg-purple-500 text-white text-sm font-semibold px-4 py-2 rounded-xl transition-colors">+ Add More</button>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-10">
+            {TIERS.map(t => (
+              <div key={t.id} className="bg-gray-900 border border-gray-800 rounded-2xl p-5 text-center">
+                <div className="text-3xl mb-2">{t.emoji}</div>
+                <div className="text-gray-300 text-sm font-medium">{t.name}</div>
+                <div className="text-4xl font-black text-purple-400 mt-2">{grouped[t.id]}</div>
+              </div>
+            ))}
+          </div>
+          <div className="bg-gray-900 border border-gray-800 rounded-2xl p-5">
+            <div className="text-xs text-gray-500 font-mono mb-3">Drop rate breakdown (your session)</div>
+            <div className="flex gap-4 flex-wrap">
+              {TIERS.map(t => {
+                const pct = total > 0 ? ((grouped[t.id] / total) * 100).toFixed(1) : '0.0';
+                return (
+                  <div key={t.id} className="flex items-center gap-2 text-sm">
+                    <span>{t.emoji}</span>
+                    <div className="w-28 h-2 bg-gray-800 rounded-full overflow-hidden">
+                      <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: TIER_COLORS[t.id] }} />
+                    </div>
+                    <span className="text-gray-400">{pct}%</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </main>
+      );
+    }
+
+    // ── Root ───────────────────────────────────────────────────────────────
+
+    function ScoopSimulator() {
+      const [view,          setView]          = useState('shop');
+      const [cart,          setCart]          = useState([]);
+      const [vault,         setVault]         = useState([]);
+      const [cartOpen,      setCartOpen]      = useState(false);
+      const [pendingScoops, setPendingScoops] = useState([]); // [{ product, items }]
+      const [scoopIdx,      setScoopIdx]      = useState(0);
+
+      const cartCount = cart.reduce((s, i) => s + i.qty, 0);
+
+      const addToCart = (product) => {
+        setCart(prev => {
+          const ex = prev.find(i => i.productId === product.id);
+          return ex
+            ? prev.map(i => i.productId === product.id ? { ...i, qty: i.qty + 1 } : i)
+            : [...prev, { productId: product.id, qty: 1 }];
+        });
+        setCartOpen(true);
+      };
+
+      const updateCart = (productId, qty) => {
+        setCart(prev => qty <= 0 ? prev.filter(i => i.productId !== productId) : prev.map(i => i.productId === productId ? { ...i, qty } : i));
+      };
+
+      const goCheckout = () => { setCartOpen(false); setView('checkout'); };
+
+      const completeOrder = () => {
+        // Generate all scoop results upfront
+        const scoops = [];
+        for (const item of cart) {
+          const product = PRODUCTS.find(p => p.id === item.productId);
+          for (let i = 0; i < item.qty; i++) {
+            scoops.push({ product, items: generateScoop(product.itemCount) });
+          }
+        }
+        setCart([]);
+        setPendingScoops(scoops);
+        setScoopIdx(0);
+        setView('simulator');
+      };
+
+      const claimScoop = (items) => {
+        setVault(v => [...v, ...items.map(tier => ({ tierId: tier.id }))]);
+        const next = scoopIdx + 1;
+        if (next < pendingScoops.length) {
+          setScoopIdx(next);   // key change re-mounts SimulatorView
+        } else {
+          setPendingScoops([]);
+          setView('vault');
+        }
+      };
+
+      const handleSetView = (v) => { setView(v); setCartOpen(false); };
+
+      const currentScoop = pendingScoops[scoopIdx];
+
+      return (
+        <div className="min-h-screen bg-gray-950 text-white">
+          <Header
+            view={view}
+            setView={handleSetView}
+            cartCount={cartCount}
+            onCartClick={() => setCartOpen(o => !o)}
+          />
+
+          {cartOpen && (
+            <CartPanel cart={cart} onClose={() => setCartOpen(false)} onCheckout={goCheckout} onUpdate={updateCart} />
+          )}
+
+          {view === 'shop'      && <ShopView onAdd={addToCart} />}
+          {view === 'checkout'  && <CheckoutView cart={cart} onComplete={completeOrder} onBack={() => setView('shop')} />}
+          {view === 'simulator' && currentScoop && (
+            <SimulatorView
+              key={scoopIdx}
+              scoopItems={currentScoop.items}
+              scoopNumber={scoopIdx + 1}
+              totalScoops={pendingScoops.length}
+              onClaim={claimScoop}
+            />
+          )}
+          {view === 'vault' && <VaultView vault={vault} onShop={() => setView('shop')} />}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<ScoopSimulator />);
+  </script>
+</body>
+</html>
